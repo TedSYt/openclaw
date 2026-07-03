@@ -41,7 +41,6 @@ const CODEX_WORKSPACE_DEVELOPER_CONTEXT_BASENAMES = new Set([
   ...CODEX_TURN_SCOPED_WORKSPACE_DEVELOPER_CONTEXT_BASENAMES,
 ]);
 const CODEX_HEARTBEAT_CONTEXT_BASENAME = "heartbeat.md";
-const CODEX_MEMORY_CONTEXT_BASENAME = "memory.md";
 const CODEX_MEMORY_TOOL_NAMES = new Set(["memory_search", "memory_get"]);
 const CODEX_BOOTSTRAP_CONTEXT_ORDER = new Map<string, number>([
   ["soul.md", 10],
@@ -66,8 +65,6 @@ type CodexWorkspaceBootstrapContext = CodexBootstrapContext & {
   developerInstructionFiles?: EmbeddedContextFile[];
   turnScopedDeveloperInstructionFiles?: EmbeddedContextFile[];
   heartbeatReferenceFiles?: EmbeddedContextFile[];
-  memoryReferenceFiles?: EmbeddedContextFile[];
-  memoryToolRoutedBootstrapFiles?: CodexBootstrapFile[];
   memoryToolNames?: string[];
   memoryToolRouted?: boolean;
   promptContext?: string;
@@ -177,8 +174,6 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
         agentId: params.params.agentId ?? params.sessionAgentId,
         workspaceDir: params.effectiveWorkspace,
       });
-    // Native Codex turns should read workspace MEMORY.md through tools when
-    // possible; pasting it into every prompt turns durable memory into policy.
     const bootstrapFiles = await resolveBootstrapFilesForRun({
       workspaceDir: params.resolvedWorkspace,
       config: params.params.config,
@@ -189,45 +184,18 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       contextMode: params.params.bootstrapContextMode,
       runKind: params.params.bootstrapContextRunKind,
     });
-    const memoryToolRoutedBootstrapFiles = memoryToolsAvailable
-      ? selectCodexWorkspaceMemoryReferenceFiles({
-          bootstrapFiles,
-          workspaceDir: params.resolvedWorkspace,
-        })
-      : [];
-    const memoryReferenceFiles = memoryToolRoutedBootstrapFiles.map((file) =>
-      remapCodexContextFilePath({
-        file: toCodexEmbeddedContextFile(file),
-        sourceWorkspaceDir: params.resolvedWorkspace,
-        targetWorkspaceDir: params.effectiveWorkspace,
-      }),
-    );
-    const contextFiles = buildBootstrapContextForFiles(
-      memoryToolsAvailable
-        ? bootstrapFiles.filter(
-            (file) =>
-              !isCodexWorkspaceRootMemoryBootstrapFile({
-                file,
-                workspaceDir: params.resolvedWorkspace,
-              }),
-          )
-        : bootstrapFiles,
-      {
-        config: params.params.config,
-        agentId: params.params.agentId ?? params.sessionAgentId,
-        warn: (message) => embeddedAgentLog.warn(message),
-      },
-    ).map((file) =>
+    const contextFiles = buildBootstrapContextForFiles(bootstrapFiles, {
+      config: params.params.config,
+      agentId: params.params.agentId ?? params.sessionAgentId,
+      warn: (message) => embeddedAgentLog.warn(message),
+    }).map((file) =>
       remapCodexContextFilePath({
         file,
         sourceWorkspaceDir: params.resolvedWorkspace,
         targetWorkspaceDir: params.effectiveWorkspace,
       }),
     );
-    const promptContextFiles = selectCodexWorkspacePromptContextFiles(contextFiles, {
-      excludeMemory: memoryToolsAvailable,
-      memoryWorkspaceDir: params.effectiveWorkspace,
-    });
+    const promptContextFiles = selectCodexWorkspacePromptContextFiles(contextFiles);
     const developerInstructionFiles = shouldInjectCodexOpenClawPromptContext(params.params)
       ? selectCodexWorkspaceInheritedDeveloperInstructionFiles(contextFiles)
       : [];
@@ -244,8 +212,6 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       developerInstructionFiles,
       turnScopedDeveloperInstructionFiles,
       heartbeatReferenceFiles,
-      memoryReferenceFiles,
-      memoryToolRoutedBootstrapFiles,
       memoryToolNames: [...params.memoryToolNames],
       memoryToolRouted: memoryToolsAvailable,
       promptContext: renderCodexWorkspaceBootstrapPromptContext(promptContextFiles),
@@ -256,7 +222,6 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       ),
       memoryCollaborationInstructions: shouldInjectCodexOpenClawPromptContext(params.params)
         ? renderCodexWorkspaceMemoryCollaborationInstructions({
-            files: memoryReferenceFiles,
             toolNames: params.memoryToolNames,
             memoryToolRouted: memoryToolsAvailable,
             citationsMode: params.params.config?.memory?.citations,
@@ -316,9 +281,6 @@ export function buildCodexSystemPromptReport(params: {
         ...(params.workspaceBootstrapContext.developerInstructionFiles ?? []),
         ...(params.workspaceBootstrapContext.turnScopedDeveloperInstructionFiles ?? []),
       ],
-      memoryToolRoutedBootstrapFiles:
-        params.workspaceBootstrapContext.memoryToolRoutedBootstrapFiles ?? [],
-      memoryToolRouted: params.workspaceBootstrapContext.memoryToolRouted === true,
     }),
     skills: {
       promptChars: skillsPrompt.length,
@@ -414,18 +376,10 @@ function buildCodexBootstrapInjectionStats(params: {
   bootstrapFiles: CodexBootstrapFile[];
   injectedFiles: EmbeddedContextFile[];
   developerInstructionFiles?: EmbeddedContextFile[];
-  memoryToolRoutedBootstrapFiles?: CodexBootstrapFile[];
-  memoryToolRouted?: boolean;
 }): CodexSystemPromptReport["injectedWorkspaceFiles"] {
   const injectedIndex = indexCodexContextFileContent(params.injectedFiles);
   const developerInstructionIndex = indexCodexContextFileContent(
     params.developerInstructionFiles ?? [],
-  );
-  const memoryToolRoutedPaths = new Set(
-    (params.memoryToolRoutedBootstrapFiles ?? [])
-      .map((file) => readNonEmptyString(file.path))
-      .filter(isNonEmptyString)
-      .map(normalizeCodexContextFilePath),
   );
   return params.bootstrapFiles.map((file) => {
     const fileName = readNonEmptyString(file.name);
@@ -433,16 +387,11 @@ function buildCodexBootstrapInjectionStats(params: {
     const displayName = (fileName ?? getCodexContextFileDisplayBasename(pathValue)) || pathValue;
     const baseName = getCodexContextFileBasename(pathValue || fileName || "");
     const rawChars = file.missing ? 0 : (file.content ?? "").trimEnd().length;
-    const memoryToolRoutedFile =
-      baseName === CODEX_MEMORY_CONTEXT_BASENAME &&
-      params.memoryToolRouted === true &&
-      memoryToolRoutedPaths.has(normalizeCodexContextFilePath(pathValue));
-    const injected = memoryToolRoutedFile
-      ? undefined
-      : (readCodexIndexedContextFileContent(injectedIndex, pathValue, fileName) ??
-        readCodexIndexedContextFileContent(developerInstructionIndex, pathValue, fileName));
-    let injectedChars = memoryToolRoutedFile ? 0 : (injected?.length ?? 0);
-    let truncated = memoryToolRoutedFile ? false : !file.missing && injectedChars < rawChars;
+    const injected =
+      readCodexIndexedContextFileContent(injectedIndex, pathValue, fileName) ??
+      readCodexIndexedContextFileContent(developerInstructionIndex, pathValue, fileName);
+    let injectedChars = injected?.length ?? 0;
+    let truncated = !file.missing && injectedChars < rawChars;
     if (injected === undefined) {
       if (CODEX_NATIVE_PROJECT_DOC_BASENAMES.has(baseName)) {
         injectedChars = rawChars;
@@ -675,9 +624,7 @@ function renderCodexWorkspaceBootstrapPromptContext(
 
 function selectCodexWorkspacePromptContextFiles(
   contextFiles: EmbeddedContextFile[],
-  options: { excludeMemory?: boolean; memoryWorkspaceDir?: string } = {},
 ): EmbeddedContextFile[] {
-  const excludeMemory = options.excludeMemory ?? true;
   return contextFiles
     .filter((file) => {
       const baseName = getCodexContextFileBasename(file.path);
@@ -686,11 +633,6 @@ function selectCodexWorkspacePromptContextFiles(
         !CODEX_NATIVE_PROJECT_DOC_BASENAMES.has(baseName) &&
         !CODEX_WORKSPACE_DEVELOPER_CONTEXT_BASENAMES.has(baseName) &&
         baseName !== CODEX_HEARTBEAT_CONTEXT_BASENAME &&
-        (!excludeMemory ||
-          !isCodexWorkspaceRootMemoryContextFile({
-            file,
-            workspaceDir: options.memoryWorkspaceDir,
-          })) &&
         !isMissingCodexBootstrapContextFile(file)
       );
     })
@@ -809,52 +751,7 @@ function renderCodexWorkspaceHeartbeatReference(files: EmbeddedContextFile[]): s
   return lines.join("\n").trim();
 }
 
-function selectCodexWorkspaceMemoryReferenceFiles(params: {
-  bootstrapFiles: CodexBootstrapFile[];
-  workspaceDir: string;
-}): CodexBootstrapFile[] {
-  return params.bootstrapFiles
-    .filter((file) => {
-      return (
-        isCodexWorkspaceRootMemoryBootstrapFile({
-          file,
-          workspaceDir: params.workspaceDir,
-        }) &&
-        !file.missing &&
-        (file.content ?? "").trim().length > 0
-      );
-    })
-    .toSorted(compareCodexBootstrapFiles);
-}
-
-/**
- * Renders a memory-file reference that points Codex at memory tools instead of
- * embedding MEMORY.md contents.
- */
-export function renderCodexWorkspaceMemoryReference(params: {
-  files: EmbeddedContextFile[];
-  toolNames?: readonly string[];
-}): string | undefined {
-  if (params.files.length === 0) {
-    return undefined;
-  }
-  const toolNames = params.toolNames?.length
-    ? params.toolNames
-    : Array.from(CODEX_MEMORY_TOOL_NAMES);
-  const lines = [
-    "## OpenClaw Workspace Memory",
-    "",
-    `MEMORY.md exists in the active agent workspace as a memory file, not an instruction file. OpenClaw does not paste its contents into native Codex turns; use ${toolNames.join(" or ")} when durable memory is relevant and the tools are available.`,
-    "",
-  ];
-  for (const file of params.files) {
-    lines.push(`- ${file.path}`);
-  }
-  return lines.join("\n").trim();
-}
-
 function renderCodexWorkspaceMemoryCollaborationInstructions(params: {
-  files: EmbeddedContextFile[];
   toolNames: readonly string[];
   memoryToolRouted: boolean;
   citationsMode?: Parameters<typeof buildMemorySystemPromptAddition>[0]["citationsMode"];
@@ -865,12 +762,7 @@ function renderCodexWorkspaceMemoryCollaborationInstructions(params: {
         citationsMode: params.citationsMode,
       })
     : undefined;
-  const memoryReferenceInstructions = renderCodexWorkspaceMemoryReference({
-    files: params.files,
-    toolNames: params.toolNames,
-  });
-  const sections = [memoryRecallInstructions, memoryReferenceInstructions].filter(isNonEmptyString);
-  return sections.length > 0 ? sections.join("\n\n") : undefined;
+  return memoryRecallInstructions;
 }
 
 function renderCodexMemoryRecallInstructions(params: {
@@ -928,50 +820,6 @@ function isMissingCodexBootstrapContextFile(file: EmbeddedContextFile): boolean 
   return file.content.trimStart().startsWith("[MISSING] Expected at:");
 }
 
-function toCodexEmbeddedContextFile(file: CodexBootstrapFile): EmbeddedContextFile {
-  return {
-    path: readNonEmptyString(file.path) ?? readNonEmptyString(file.name) ?? "",
-    content: file.content ?? "",
-  };
-}
-
-function isCodexWorkspaceRootMemoryBootstrapFile(params: {
-  file: CodexBootstrapFile;
-  workspaceDir: string;
-}): boolean {
-  return isCodexWorkspaceRootMemoryPath({
-    filePath: readNonEmptyString(params.file.path) ?? readNonEmptyString(params.file.name) ?? "",
-    workspaceDir: params.workspaceDir,
-  });
-}
-
-function isCodexWorkspaceRootMemoryContextFile(params: {
-  file: EmbeddedContextFile;
-  workspaceDir?: string;
-}): boolean {
-  if (!params.workspaceDir) {
-    return false;
-  }
-  return isCodexWorkspaceRootMemoryPath({
-    filePath: params.file.path,
-    workspaceDir: params.workspaceDir,
-  });
-}
-
-function isCodexWorkspaceRootMemoryPath(params: {
-  filePath: string;
-  workspaceDir: string;
-}): boolean {
-  const filePath = params.filePath.trim();
-  if (!filePath) {
-    return false;
-  }
-  const absolutePath = path.isAbsolute(filePath)
-    ? path.resolve(filePath)
-    : path.resolve(params.workspaceDir, filePath);
-  return absolutePath === path.join(path.resolve(params.workspaceDir), "MEMORY.md");
-}
-
 function isSameCodexWorkspacePath(left: string, right: string): boolean {
   return path.resolve(left) === path.resolve(right);
 }
@@ -1022,13 +870,6 @@ function compareCodexContextFiles(left: EmbeddedContextFile, right: EmbeddedCont
     return leftBase.localeCompare(rightBase);
   }
   return leftPath.localeCompare(rightPath);
-}
-
-function compareCodexBootstrapFiles(left: CodexBootstrapFile, right: CodexBootstrapFile): number {
-  return compareCodexContextFiles(
-    toCodexEmbeddedContextFile(left),
-    toCodexEmbeddedContextFile(right),
-  );
 }
 
 function normalizeCodexContextFilePath(filePath: string): string {

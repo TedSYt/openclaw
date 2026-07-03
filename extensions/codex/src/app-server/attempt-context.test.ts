@@ -102,6 +102,7 @@ describe("Codex app-server attempt context", () => {
             defaults: {
               workspace: workspaceDir,
             },
+            list: [{ id: "main", default: true }],
           },
         },
       } as EmbeddedRunAttemptParams,
@@ -112,9 +113,66 @@ describe("Codex app-server attempt context", () => {
       memoryToolNames: ["memory_search", "memory_get"],
     });
 
-    expect(context.memoryReferenceFiles).toEqual([]);
     expect(context.promptContext).toContain(memorySummary);
     expect(context.memoryToolRouted).toBe(false);
+  });
+
+  it("keeps root MEMORY.md injected when memory tools are available", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-workspace-"));
+    const rootMemorySummary = "Root memory summary for the next turn.";
+    const indexedMemoryDetail = "Detailed diary entry should stay tool-routed.";
+    await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), rootMemorySummary);
+    await fs.mkdir(path.join(workspaceDir, "memory"));
+    await fs.writeFile(path.join(workspaceDir, "memory", "2026-01-01.md"), indexedMemoryDetail);
+
+    const context = await buildCodexWorkspaceBootstrapContext({
+      params: {
+        sessionId: "session-1",
+        sessionKey: "agent:main:session-1",
+        provider: "codex",
+        modelId: "gpt-5.5",
+        config: {
+          agents: {
+            defaults: {
+              workspace: workspaceDir,
+            },
+            list: [{ id: "main", default: true }],
+          },
+        },
+      } as EmbeddedRunAttemptParams,
+      resolvedWorkspace: workspaceDir,
+      effectiveWorkspace: workspaceDir,
+      sessionKey: "agent:main:session-1",
+      sessionAgentId: "main",
+      memoryToolNames: ["memory_search", "memory_get"],
+    });
+
+    expect(context.memoryToolRouted).toBe(true);
+    expect(context.promptContext).toContain(rootMemorySummary);
+    expect(context.promptContext).not.toContain(indexedMemoryDetail);
+    expect(context.memoryCollaborationInstructions ?? "").not.toContain("does not paste");
+
+    const report = buildCodexSystemPromptReport({
+      attempt: {
+        sessionId: "session-1",
+        provider: "codex",
+        modelId: "gpt-5.5",
+      } as EmbeddedRunAttemptParams,
+      sessionKey: "agent:main:session-1",
+      workspaceDir,
+      developerInstructions: "",
+      workspaceBootstrapContext: context,
+      skillsPrompt: "",
+      tools: [],
+    });
+
+    expect(report.injectedWorkspaceFiles.find((entry) => entry.name === "MEMORY.md")).toEqual(
+      expect.objectContaining({
+        rawChars: rootMemorySummary.length,
+        injectedChars: rootMemorySummary.length,
+        truncated: false,
+      }),
+    );
   });
 
   it("remaps Codex bootstrap files under dot-prefixed workspace directories", () => {
