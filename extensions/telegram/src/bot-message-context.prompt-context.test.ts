@@ -1,27 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { buildInboundUserContextPrefix } from "../../../src/auto-reply/reply/inbound-meta.js";
-import { buildReplyPromptEnvelopeBase } from "../../../src/auto-reply/reply/prompt-prelude.js";
 import { buildTelegramMessageContextForTest } from "./bot-message-context.test-harness.js";
 import type { TelegramPromptContextEntry } from "./bot-message-context.types.js";
 
-type RoomEventPromptContext = Parameters<typeof buildInboundUserContextPrefix>[0] &
-  Parameters<typeof buildReplyPromptEnvelopeBase>[0]["ctx"];
+type RoomEventPromptContext = {
+  Body?: string;
+  BodyForAgent?: string;
+  MessageSid?: string;
+  MessageSidFull?: string;
+  RawBody?: string;
+  SenderName?: string;
+};
 
 function renderRoomEventPromptText(ctx: RoomEventPromptContext): string {
-  const inboundUserContext = buildInboundUserContextPrefix(ctx);
-  return (
-    buildReplyPromptEnvelopeBase({
-      ctx,
-      sessionCtx: ctx,
-      baseBody: ctx.BodyForAgent ?? ctx.Body ?? ctx.RawBody ?? "",
-      hasUserBody: true,
-      inboundUserContext,
-      isBareSessionReset: false,
-      startupAction: "new",
-      inboundEventKind: "room_event",
-      sourceReplyDeliveryMode: "message_tool_only",
-    }).currentInboundContext?.text ?? ""
-  );
+  const body = ctx.BodyForAgent ?? ctx.Body ?? ctx.RawBody ?? "";
+  const messageId = ctx.MessageSid ?? ctx.MessageSidFull;
+  const sender = ctx.SenderName;
+  const label = [messageId ? `#${messageId}` : undefined, sender].filter(Boolean).join(" ");
+  return `[OpenClaw room event]\n\nCurrent event:\n${label ? `${label}: ` : ""}${body}`;
 }
 
 const telegramChatWindowContext: TelegramPromptContextEntry = {

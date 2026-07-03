@@ -7,8 +7,6 @@ import {
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import { setReplyPayloadMetadata } from "openclaw/plugin-sdk/reply-payload-testing";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildInboundUserContextPrefix } from "../../../src/auto-reply/reply/inbound-meta.js";
-import { buildReplyPromptEnvelopeBase } from "../../../src/auto-reply/reply/prompt-prelude.js";
 import { resolveAutoTopicLabelConfig as resolveAutoTopicLabelConfigRuntime } from "./auto-topic-label-config.js";
 import type { TelegramBotDeps } from "./bot-deps.js";
 import {
@@ -28,8 +26,14 @@ import type { TelegramRuntime } from "./runtime.types.js";
 type DispatchReplyWithBufferedBlockDispatcherArgs = Parameters<
   TelegramBotDeps["dispatchReplyWithBufferedBlockDispatcher"]
 >[0];
-type RoomEventPromptContext = Parameters<typeof buildInboundUserContextPrefix>[0] &
-  Parameters<typeof buildReplyPromptEnvelopeBase>[0]["ctx"];
+type RoomEventPromptContext = {
+  Body?: string;
+  BodyForAgent?: string;
+  MessageSid?: string;
+  MessageSidFull?: string;
+  RawBody?: string;
+  SenderName?: string;
+};
 
 const createTelegramDraftStream = vi.hoisted(() => vi.fn());
 const dispatchReplyWithBufferedBlockDispatcher = vi.hoisted(() =>
@@ -425,20 +429,11 @@ describe("dispatchTelegramMessage draft streaming", () => {
   }
 
   function renderRoomEventPromptText(ctx: RoomEventPromptContext): string {
-    const inboundUserContext = buildInboundUserContextPrefix(ctx);
-    return (
-      buildReplyPromptEnvelopeBase({
-        ctx,
-        sessionCtx: ctx,
-        baseBody: ctx.BodyForAgent ?? ctx.Body ?? ctx.RawBody ?? "",
-        hasUserBody: true,
-        inboundUserContext,
-        isBareSessionReset: false,
-        startupAction: "new",
-        inboundEventKind: "room_event",
-        sourceReplyDeliveryMode: "message_tool_only",
-      }).currentInboundContext?.text ?? ""
-    );
+    const body = ctx.BodyForAgent ?? ctx.Body ?? ctx.RawBody ?? "";
+    const messageId = ctx.MessageSid ?? ctx.MessageSidFull;
+    const sender = ctx.SenderName;
+    const label = [messageId ? `#${messageId}` : undefined, sender].filter(Boolean).join(" ");
+    return `[OpenClaw room event]\n\nCurrent event:\n${label ? `${label}: ` : ""}${body}`;
   }
 
   function createContext(overrides?: Partial<TelegramMessageContext>): TelegramMessageContext {
